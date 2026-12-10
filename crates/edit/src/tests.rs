@@ -822,6 +822,118 @@ fn fades_follow_a_regular_trim() {
     fx.seq.check().unwrap();
 }
 
+/// A ripple trim, roll, slide or rate stretch that leaves a clip shorter than its fades keeps them
+/// inside the clip, on its edges, as a regular trim does: a fade reaching past its clip would cover
+/// the neighbouring clip with the faded one.
+#[test]
+fn fades_stay_within_a_clip_shortened_by_ripple_roll_or_slide() {
+    for case in ["ripple trim in", "ripple trim out", "ripple trim group", "roll", "slide", "rate stretch"] {
+        let mut fx = Fx::new();
+        let v1 = fx.v(0);
+        let a = fx.put(v1, 0, 20, 100);
+        let b = fx.put(v1, 20, 20, 100);
+        let c = fx.put(v1, 40, 20, 100);
+        let fade = |id, start, from, to| Transition {
+            id: TransitionId(id),
+            effect: filmcraft_project::find_effect("cross_dissolve").unwrap().instance(),
+            start: f(start),
+            duration: f(6),
+            from,
+            to,
+            align: Default::default(),
+            reverse: false,
+        };
+        // b fades in and out; a and c are its neighbours
+        fx.seq.track_mut(v1).unwrap().transitions = vec![fade(1, 20, None, Some(b)), fade(2, 34, Some(b), None)];
+        let mut n = fx.next;
+        let ctx = &mut Fx::ctx(&mut n);
+        let applied = match case {
+            "ripple trim in" => trim(&mut fx.seq, b, Edge::In, TrimMode::Ripple, f(17), ctx),
+            "ripple trim out" => trim(&mut fx.seq, b, Edge::Out, TrimMode::Ripple, -f(17), ctx),
+            "ripple trim group" => ripple_trim_group(&mut fx.seq, &[b], Edge::Out, -f(17), ctx),
+            "roll" => roll(&mut fx.seq, a, b, f(17), ctx),
+            "rate stretch" => rate_stretch(&mut fx.seq, b, Edge::Out, -f(17), ctx).map(|_| -f(17)),
+            _ => {
+                // b slides 17 frames right: c, with its own fades, is left 3 frames long
+                fx.seq.track_mut(v1).unwrap().transitions = vec![fade(1, 40, None, Some(c)), fade(2, 54, Some(c), None)];
+                slide(&mut fx.seq, b, f(17), ctx)
+            }
+        };
+        assert_eq!(applied.unwrap().abs(), f(17), "{case}");
+        let t = fx.seq.track(v1).unwrap();
+        assert_eq!(t.transitions.len(), 2, "{case}");
+        for tr in &t.transitions {
+            let clip = t.item(tr.from.or(tr.to).unwrap()).unwrap();
+            assert!(clip.duration < f(6), "{case}: the clip is shorter than its fades");
+            assert!(
+                tr.start >= clip.start && tr.end() <= clip.end(),
+                "{case}: fade {:?} {:?}+{:?} reaches past its clip {:?}+{:?}",
+                tr.id,
+                tr.start,
+                tr.duration,
+                clip.start,
+                clip.duration
+            );
+            let on_edge = if tr.to.is_some() { tr.start == clip.start } else { tr.end() == clip.end() };
+            assert!(on_edge, "{case}: fade {:?} left its clip's edge", tr.id);
+        }
+        fx.seq.check().unwrap();
+    }
+}
+
+/// A multicam audio fade may run on over the pieces its clip continues in; a ripple edit elsewhere
+/// leaves it as it is, and so does a rate stretch with no room to stretch, also at a speed whose
+/// media length isn't a whole number of ticks.
+#[test]
+fn a_ripple_edit_keeps_a_multicam_fade_over_its_pieces() {
+    for speed in [1.0, 0.7] {
+        let mut fx = Fx::new();
+        let (v1, a1) = (fx.v(0), fx.a(0));
+        let pieces: Vec<ClipId> = [(0, 12), (12, 12), (24, 36)].into_iter().map(|(start, dur)| fx.put(a1, start, dur, 100 + start)).collect();
+        let x = fx.put(v1, 60, 20, 100);
+        let track = fx.seq.track_mut(a1).unwrap();
+        if speed != 1.0 {
+            // the first cut a tick late, so 0.7 of the first piece's length isn't whole
+            track.items[0].duration += Tick(1);
+            track.items[1].start += Tick(1);
+            track.items[1].duration -= Tick(1);
+            let mut source = f(100);
+            for it in &mut track.items {
+                it.speed = speed;
+                it.source_in = source;
+                source = it.source_out();
+            }
+        }
+        for it in &mut track.items {
+            it.multicam = Some(filmcraft_project::MulticamSel { enabled: true, angle: 0 });
+        }
+        track.transitions = vec![Transition {
+            id: TransitionId(1),
+            effect: filmcraft_project::find_effect("cross_dissolve").unwrap().instance(),
+            start: f(0),
+            duration: f(40),
+            from: None,
+            to: Some(pieces[0]),
+            align: Default::default(),
+            reverse: false,
+        }];
+        assert_eq!(
+            fx.seq.track(a1).unwrap().multicam_fade_span(&fx.seq.track(a1).unwrap().transitions[0]).map(|r| r.end()),
+            Some(f(60)),
+            "{speed}: the pieces continue"
+        );
+        let mut n = fx.next;
+        trim(&mut fx.seq, x, Edge::Out, TrimMode::Ripple, -f(5), &mut Fx::ctx(&mut n)).unwrap();
+        let tr = &fx.seq.track(a1).unwrap().transitions[0];
+        assert_eq!((tr.start, tr.duration), (f(0), f(40)), "{speed}: the fade still spans the pieces after a ripple trim");
+        // the next piece leaves the first no room to stretch: nothing changes
+        rate_stretch(&mut fx.seq, pieces[0], Edge::Out, f(5), &mut Fx::ctx(&mut n)).unwrap();
+        let t = fx.seq.track(a1).unwrap();
+        assert_eq!(t.item(pieces[0]).unwrap().speed, speed, "{speed}: the speed is kept");
+        assert_eq!((t.transitions[0].start, t.transitions[0].duration), (f(0), f(40)), "{speed}: the fade still spans the pieces after a rate stretch");
+    }
+}
+
 #[test]
 fn fades_follow_a_non_ripple_speed_change() {
     // #918: faster without ripple shortens the clip; the fade-out stays on the new out point.

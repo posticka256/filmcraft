@@ -217,7 +217,7 @@ fn transitions_follow_cuts(before: &Sequence, after: &mut Sequence) {
     let frame = after.settings.frame_rate.frame_duration();
     for track in after.all_tracks_mut() {
         let Some(old) = before.track(track.id) else { continue };
-        let shifts: Vec<(Tick, Option<(Tick, Tick, Tick)>)> = track
+        let shifts: Vec<(Tick, Option<(Tick, Tick, Tick)>, Option<(Tick, Tick)>)> = track
             .transitions
             .iter()
             .map(|tr| {
@@ -225,16 +225,38 @@ fn transitions_follow_cuts(before: &Sequence, after: &mut Sequence) {
                     (Some(a), Some(b)) => b - a,
                     _ => Tick::ZERO,
                 };
-                (d, clips_span(track, tr))
+                (d, clips_span(track, tr), fade_clip(track, tr))
             })
             .collect();
-        for (tr, (d, within)) in track.transitions.iter_mut().zip(shifts) {
+        for (tr, (d, within, clip)) in track.transitions.iter_mut().zip(shifts) {
             tr.start += d;
             if let Some(span) = within {
                 keep_within_clips(tr, span, frame);
             }
+            if let Some(clip) = clip {
+                keep_within_clip(tr, clip);
+            }
         }
     }
+}
+
+/// Where a one-sided transition (a fade in from nothing or out to nothing) may be, as (start, end):
+/// its clip, or the run of multicam audio pieces it spans ([`transitions::bounds`]).
+fn fade_clip(track: &Track, tr: &Transition) -> Option<(Tick, Tick)> {
+    match (tr.from, tr.to) {
+        (Some(_), None) | (None, Some(_)) => transitions::bounds(track, tr).map(|(start, _, end)| (start, end)),
+        _ => None,
+    }
+}
+
+/// Move a fade that reaches past its clip back inside it, on the clip's edge and no longer than
+/// the clip, as [`fades_follow_edges`] does after a regular trim.
+fn keep_within_clip(tr: &mut Transition, (start, end): (Tick, Tick)) {
+    if tr.start >= start && tr.end() <= end {
+        return;
+    }
+    tr.duration = tr.duration.min(end - start);
+    tr.start = if tr.to.is_some() { start } else { end - tr.duration };
 }
 
 /// The two clips of a transition between clips as (first clip's start, cut, second clip's end),
@@ -1200,6 +1222,11 @@ pub fn rate_stretch_items(seq: &mut Sequence, clips: &[ClipId], edge: Edge, delt
             d = x;
         }
     }
+    // no room to stretch: nothing changes (recomputing the speed from rounded media lengths would
+    // move it, and part a clip from the multicam pieces it continues in)
+    if d == Tick::ZERO {
+        return Ok(seq.find_item(clips[0]).ok_or(EditError::NoItem(clips[0]))?.1.speed);
+    }
     let mut speed = 1.0;
     for c in clips {
         let (_, it) = seq.find_item(*c).ok_or(EditError::NoItem(*c))?;
@@ -1209,12 +1236,21 @@ pub fn rate_stretch_items(seq: &mut Sequence, clips: &[ClipId], edge: Edge, delt
             Edge::In => it.duration - d,
         };
         speed = src_len.0 as f64 / new_dur.0 as f64;
-        let (_, it) = seq.find_item_mut(*c).ok_or(EditError::NoItem(*c))?;
+        let (tid, it) = seq.find_item_mut(*c).ok_or(EditError::NoItem(*c))?;
         if edge == Edge::In {
             it.start += d;
         }
         it.duration = new_dur;
         it.speed = speed;
+        // the clip's fades stay within it (or the multicam pieces they span), as after a ripple trim
+        let track = seq.track_mut(tid).ok_or(EditError::NoTrack(tid))?;
+        let fits: Vec<Option<(Tick, Tick)>> =
+            track.transitions.iter().map(|tr| fade_clip(track, tr).filter(|_| tr.from == Some(*c) || tr.to == Some(*c))).collect();
+        for (tr, fit) in track.transitions.iter_mut().zip(fits) {
+            if let Some(clip) = fit {
+                keep_within_clip(tr, clip);
+            }
+        }
     }
     Ok(speed)
 }
